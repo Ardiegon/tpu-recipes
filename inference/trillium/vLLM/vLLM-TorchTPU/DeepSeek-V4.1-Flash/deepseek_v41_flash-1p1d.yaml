@@ -1,0 +1,1156 @@
+# Disaggregated 1P1D DeepSeek-V4.1-Flash Serving Manifest for Trillium TPU (2 x 4x8 = 64 TPU v6e Chips)
+# Verified stack: vllm-torchtpu tag dsv41-flash/v6e-1p1d-2026-12-10 (commit 83e4c1cae18c1fe6cbc15af62dea40423ed44af9)
+#                 + vLLM v0.33.0 (4ba787ec99) with benchmarks/dsv41_tpu7x/patches/vllm-v0.33.0/0001..0004.
+# Substitute <REGISTRY> and <YOUR_GCS_MODEL_BUCKET> before applying:
+#   sed -e "s|<REGISTRY>|${IMAGE_REGISTRY}|g" \
+#       -e "s|<YOUR_GCS_MODEL_BUCKET>|${GCS_MODEL_BUCKET}|g" \
+#       deepseek_v41_flash-1p1d.yaml | kubectl apply -f -
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: vllm-dsv41-flash-prefill
+  namespace: vllm-dsv41-flash
+  annotations:
+    leaderworkerset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool
+spec:
+  replicas: 1
+  leaderWorkerTemplate:
+    size: 8
+    restartPolicy: RecreateGroupOnPodRestart
+    leaderTemplate:
+      metadata:
+        labels:
+          app: vllm-dsv41-flash-prefill
+          role: leader
+      spec:
+        hostNetwork: true
+        dnsPolicy: ClusterFirstWithHostNet
+        enableServiceLinks: false
+        nodeSelector:
+          cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+          cloud.google.com/gke-tpu-topology: 4x8
+        tolerations:
+        - key: "google.com/tpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+        containers:
+        - name: vllm-torchtpu
+          image: <REGISTRY>/vllm-tpu:dsv41-v6e-1p1d
+          imagePullPolicy: Always
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-c"]
+          args:
+          - |
+            set -euo pipefail
+            ulimit -c 0 || true
+            ulimit -n 65536 || true
+            sysctl -w vm.max_map_count=8388608 >/dev/null 2>&1 || true
+            if [[ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]]; then
+              echo 2000000 > /sys/module/vfio_iommu_type1/parameters/dma_entry_limit 2>/dev/null || true
+            fi
+
+            ROLE="prefill"
+            NODE_RANK=0
+            : "${POD_IP:?POD_IP must be injected via Kubernetes downward API}"
+            ROLE_HEAD_IP="${POD_IP}"
+            MODEL_URI="gs://<YOUR_GCS_MODEL_BUCKET>/DeepSeek-V4.1-Flash"
+            CKPT="/dev/shm/DeepSeek-V4.1-Flash"
+            LOG="/dev/shm/vllm_prefill_node0.log"
+            B="/workspace/vllm-torchtpu/benchmarks/dsv41_tpu7x"
+            MOCK_META_PORT=18080
+
+            # Stage loopback mock metadata (:18080) and LD_PRELOAD hook so vLLM's mp backend sees single-VM
+            # tpu-env attributes without colliding with hostNetwork port 80 or breaking gcloud Workload Identity.
+            python3 - "${B}/support/mock_metadata.py" /workspace/mock_metadata.py "${MOCK_META_PORT}" <<'PYEOF'
+            import pathlib, sys
+            src = pathlib.Path(sys.argv[1]).read_text()
+            port = int(sys.argv[3])
+            dst = src.replace("port=80", f"port={port}").replace("server_address = ('', port)", "server_address = ('127.0.0.1', port)")
+            assert f"port={port}" in dst and "'127.0.0.1'" in dst
+            pathlib.Path(sys.argv[2]).write_text(dst)
+            PYEOF
+
+            python3 - "${B}/support/metadata_hook.c" /tmp/metadata_hook_pd.c "${MOCK_META_PORT}" <<'PYEOF'
+            import pathlib, sys
+            src = pathlib.Path(sys.argv[1]).read_text()
+            port = int(sys.argv[3])
+            dst = src.replace("htons(80)", f"htons({port})")
+            assert f"htons({port})" in dst
+            pathlib.Path(sys.argv[2]).write_text(dst)
+            PYEOF
+            gcc -shared -fPIC -O2 -o /workspace/metadata_hook.so /tmp/metadata_hook_pd.c -ldl
+
+            mkdir -p /workspace/sitecustomize_bench
+            cp "${B}/scripts/pd/sitecustomize_pd.py" /workspace/sitecustomize_bench/sitecustomize.py
+            cp "${B}/support/sitecustomize_bench/decode_bench_seeding.py" /workspace/sitecustomize_bench/
+            [[ -e /workspace/vllm ]] || ln -s /workspace/vllm-torchtpu/vllm /workspace/vllm
+
+            LD_PRELOAD="" python3 /workspace/mock_metadata.py > /workspace/mock_metadata.log 2>&1 &
+            sleep 1
+            curl -sf -H "Metadata-Flavor: Google" "http://127.0.0.1:${MOCK_META_PORT}/computeMetadata/v1/project/project-id" >/dev/null
+
+            # Copy 48 safetensors shards from regional GCS into /dev/shm BEFORE enabling LD_PRELOAD.
+            mkdir -p "${CKPT}" /dev/shm/tmp
+            for ckpt_try in 1 2 3 4 5 6 7 8; do
+              rm -f "${CKPT}"/*.gstmp 2>/dev/null || true
+              if CLOUDSDK_STORAGE_SLICED_OBJECT_DOWNLOAD_MAX_COMPONENTS=4 \
+                 gcloud storage cp -n -c "${MODEL_URI}/*.json" "${MODEL_URI}/*.jinja" "${MODEL_URI}/model-*-of-00048.safetensors" "${CKPT}/"; then
+                n_shards=$(ls "${CKPT}"/model-*-of-00048.safetensors 2>/dev/null | wc -l)
+                if [[ "${n_shards}" == "48" && -s "${CKPT}/config.json" && -s "${CKPT}/tokenizer.json" ]]; then
+                  break
+                fi
+              fi
+              sleep $(( 15 + (NODE_RANK * 3) ))
+            done
+            CLOUDSDK_STORAGE_SLICED_OBJECT_DOWNLOAD_MAX_COMPONENTS=4 \
+              gcloud storage cp -n -r "${MODEL_URI}/encoding" "${CKPT}/" || true
+            n_shards=$(ls "${CKPT}"/model-*-of-00048.safetensors 2>/dev/null | wc -l)
+            [[ "${n_shards}" == "48" && -s "${CKPT}/config.json" && -s "${CKPT}/tokenizer.json" ]] || { echo "ERROR: checkpoint incomplete (${n_shards}/48)" >&2; exit 1; }
+
+            # Free /dev/shm safetensors automatically once all 4 local TPU ranks finish loading weights.
+            : > "${LOG}"
+            (
+              set +e
+              while sleep 10; do
+                c=$(grep -c 'Memory statistics |' "${LOG}" 2>/dev/null || true)
+                if [[ "${c:-0}" -ge 4 ]]; then
+                  rm -f "${CKPT}"/*.safetensors "${CKPT}"/.done_*
+                  echo "[ckpt-watch] Freed /dev/shm safetensors after ${c} ranks reported Memory statistics." >&2
+                  exit 0
+                fi
+              done
+            ) &
+
+            CACHE_ROOT="/dev/shm/pd_cache_${ROLE}"
+            mkdir -p "${CACHE_ROOT}"/{vllm,xla,inductor,tmp,plan_dump}
+            rm -rf /dev/shm/psm_* /dev/shm/sem.* /tmp/libengram_gather_omp_*.so 2>/dev/null || true
+
+            # Clear GKE-injected single-process / MegaScale variables so mp manages DP32 cleanly.
+            export MEGASCALE_COORDINATOR_ADDRESS="" MEGASCALE_NUM_SLICES="" MEGASCALE_PORT="" MEGASCALE_SLICE_ID=""
+            export TPU_PROCESS_ADDRESSES="" TPU_PROCESS_PORT="" TPU_WORKER_HOSTNAMES=""
+            unset TPU_WORKER_ID TPU_VISIBLE_CHIPS TPU_RUNTIME_METRICS_PORTS VBAR_CONTROL_SERVICE_URL TPU_TOPOLOGY_WRAP TPU_TOPOLOGY_ALT || true
+            unset TPU_HOST_BOUNDS HOST_BOUNDS TPU_TOPOLOGY TOPOLOGY TPU_CHIPS_PER_HOST_BOUNDS CHIPS_PER_HOST_BOUNDS TPU_ACCELERATOR_TYPE TPU_VISIBLE_DEVICES || true
+            unset TORCH_TPU_SLICEBUILDER_ADDRESSES MASTER_ADDR MASTER_PORT TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL || true
+
+            export TPU_MULTIHOST_BACKEND=mp TPU_SKIP_MDS_QUERY=1
+            export VLLM_HOST_IP="${POD_IP}"
+            export TORCH_TPU_DP_MASTER_PORT=29700
+            export TORCH_TPU_BASE_PORT=8070
+            [ -S /var/run/tpu-plugin/vbar.sock ] && export VBAR_CONTROL_SERVICE_URL="unix:///var/run/tpu-plugin/vbar.sock"
+            export GCE_METADATA_HOST="127.0.0.1:${MOCK_META_PORT}"
+            export GCE_METADATA_IP="169.254.169.254"
+            export GOOGLE_CLOUD_PROJECT="dsv41-local" GCLOUD_PROJECT="dsv41-local"
+            export LD_PRELOAD=/workspace/metadata_hook.so
+
+            export VLLM_CACHE_ROOT="${CACHE_ROOT}/vllm"
+            export VLLM_XLA_CACHE_PATH="${CACHE_ROOT}/xla"
+            export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${CACHE_ROOT}/xla"
+            export TORCHINDUCTOR_CACHE_DIR="${CACHE_ROOT}/inductor"
+            export TMPDIR="${CACHE_ROOT}/tmp"
+            export VLLM_ENGINE_READY_TIMEOUT_S=7200
+            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1200
+            export OMP_NUM_THREADS=6 GOMP_SPINCOUNT=1000
+            export USE_PHASED_PROFILER=false VLLM_LOG_POST_WARMUP_HBM=1
+            export VLLM_PLUGINS=torchtpu,torchtpu_layers VLLM_SERVER_DEV_MODE=1
+            export PYTHONPATH="/workspace/sitecustomize_bench:/workspace/vllm:/workspace/vllm-torchtpu/src"
+            export TORCHINDUCTOR_AUTOGRAD_CACHE=0 SPEC_WARMUP=0 VLLM_SPEC_WARMUP=0
+            export PYTHONFAULTHANDLER=1 PYTHONUNBUFFERED=1
+
+            # TPU v6e + DeepSeek-V4.1 common tuning (B11=1 verified 0.9401 GSM8K)
+            export DSV41_TPU_GEN=v6e
+            export VLLM_TPU_SC_LANES=8 VLLM_TPU_SC_TILE_WORDS=65536
+            export MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE=1
+            export VLLM_TPU_MOE_FP4_B11=1
+            export VLLM_DSV41_STREAMIDX_SCHED_GROUPS=0
+            export TPU_ROPE_CACHE_TRUNCATE=1 TPU_ROPE_CACHE_ROW_MAJOR=1
+            export TPU_MOE_COLLECTION_CHUNK_SIZE=8192 VLLM_TPU_FAST_TOKEN_SUBSTITUTION=0
+            export ENABLE_CONNECTOR=0 ENABLE_DECODE_BENCH_CONNECTOR=0
+            export USE_MOE_FUSED_EP_KERNEL=1 MOE_FUSED_EP_KERNEL_IMPL=v2 MOE_FUSED_EP_ENABLE_W4A8=1 MOE_FUSED_EP_V2_SHARDED_PLAN=1
+            export MOE_REQUANTIZE_BLOCK_SIZE=512 TPU_MOE_DENSE_EXPERT_THRESHOLD=0
+            export VLLM_TPU_MOE_FP8_DISPATCH=1 VLLM_DSV41_MOE_EP_V2_ALL39=0
+            export VLLM_DSV41_MOE_EP_V2_MAX_LOCAL_TOKENS=16384 TPU_MOE_SKIP_PADDED_TOKENS=0
+            export TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false
+            export VLLM_DSV41_MOE_FP4_PATH_C_MAX_TOKENS=0 VLLM_DSV41_MOE_FP4_GMM1_FP8=0
+            export VLLM_DSV41_INDEXER_CAND_READ_16K=0 VLLM_DSV41_DECODER_TP_ATTN_VERIFY=0 VLLM_DSV41_DECODER_TP_ATTN_MIN_TOKENS=999999
+            export VLLM_DSV41_CSA_UNION=0 VLLM_DSV41_CSA_UNION_SC=0 VLLM_DSV41_CSA_UNION_VERIFY_BQ=6 VLLM_DSV41_CSA_UNION_BQ=6
+            export VLLM_DSV41_CSA_UNION_M=1536 VLLM_DSV41_CSA_UNION_MAX_TOKENS=0 VLLM_DSV41_SC_UNION_MAX_BLK_SHIFT=-1
+            export VLLM_DSV41_FAST_GROUPED_ATTN=1 VLLM_DSV41_REPL_SHARED_EXPERTS=1
+            export VLLM_DSV41_ENGRAM_H2D_PREFIX=1 VLLM_DSV41_TP_SHARD_ENGRAM=0
+            export VLLM_DSV41_HYBRID_CED_DECODE=0
+            export VLLM_DSV41_TP_ATTN=0 VLLM_DSV41_TP_ATTN_MIN_TOKENS=999999 VLLM_DSV41_TP_ATTN_LOCAL_TOPK=1 VLLM_DSV41_TP_INDEXER=1
+            export VLLM_DSV41_TP_INDEXER_MIN_TOKENS=0 VLLM_DSV41_TOKEN_SHARD_MIN_TOKENS=0 VLLM_DSV41_L2_CAND_K_MIN_TOKENS=0 VLLM_DSV41_ULYSSES_MIN_TOKENS=0
+            export VLLM_DSV41_HOIST_CSA_GATHER=0 VLLM_DSV41_HOIST_CSA_MAX_TOKENS=0
+            export VLLM_DSV41_FUSED_SEAM_QUANT=1 VLLM_DSV41_FUSED_Q_ROPE=1
+            export VLLM_DSV41_DSPARK_SHARDED_CTX_KV=1 TPU_DEEPSEEK_V41_ENGRAM_DEBUG_VERIFY=0
+            export VLLM_SPLIT_TOKENIZE_MIN_CHARS=65536
+
+            # Raiden Stage-3 20L-CED KV producer configuration
+            export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 TPU_RAIDEN_DSV4_ADMISSION=1
+            export TPU_KV_RESHARD_TRANSPORT=raiden TPU_RAIDEN_TRANSFER_PARALLELISM=1
+            export TPU_ENABLE_D2H_TRANSFER=1 TPU_HMA_D2H_COPY_IMPL=device_put
+            export TPU_HMA_MIN_DONE_RECVING_BATCH=1 TPU_HMA_MAX_DONE_RECVING_BATCH=1
+            export TPU_HMA_MAX_INFLIGHT_D2H_SENDS=1 TPU_HMA_MAX_INFLIGHT_PULLS=8
+            export TPU_MAX_HOST_KV_BUFFER_SIZE=64 TPU_P2P_WAIT_PULL_TIMEOUT=600
+            export TPU_KV_SHM_POOL_GB=16
+            export TPU_SIDE_CHANNEL_PORT=9600
+            export TPU_RAIDEN_PLAN_DUMP_DIR="${CACHE_ROOT}/plan_dump"
+            export TPU_RAIDEN_RESHARD_IMPL=store
+            export TPU_RAIDEN_ADVERTISE_HOST="${POD_IP}"
+            export TPU_RAIDEN_RESHARD_PORT_BASE=27000
+            export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE=27200
+            export TPU_KV_TRANSFER_PORT=9100
+            export TPU_RAIDEN_JOB_NAME=prefill
+            export TPU_RAIDEN_ENGINE_ID=prefill-engine-dsv41-v6e
+            export TPU_KV_TRANSFER_NAMESPACE=prefill_dsv41_v6e
+            export TPU_RAIDEN_POOL_TAGS_PER_LAYER=1
+            export TPU_RAIDEN_DSV4_MAX_TRANSFER_LAYER=20
+            export VLLM_DSV41_PD_HANDOFF_TAIL_TOKENS=128
+
+            # 20L-CED Prefill MoE capacity=512 + SparseCore scatter/gather/all_gather offload (decode_safe)
+            export VLLM_DSV41_CED=1
+            export VLLM_DSV41_PURE_20L_PREFILL=1
+            export VLLM_DSV41_MOE_V2_SUBCHANNEL_FP8=0
+            export VLLM_DSV41_MOE_V2_WIRE_BF16_MAX_TOKENS=-1
+            export VLLM_DSV41_MOE_V2_REQUANTIZE=1
+            export VLLM_TPU_MOE_MAX_CAPACITY=512
+            export VLLM_DSV41_MOE_V2_CAPACITY=512
+            export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --xla_tpu_no_crash_on_oom=false --xla_tpu_scheduler_percent_shared_memory_limit=100 --xla_tpu_enable_scheduler_memory_pressure_tracking=true --xla_tpu_scheduling_annotation_deannotate_unsupported_groups=true --xla_tpu_offload_gather_to_sparsecore=true --xla_tpu_enable_offloading_scatter_to_sparsecore=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true --xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=524288 --xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=true --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=false"
+
+            vllm serve "${CKPT}" \
+              --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
+              --trust-remote-code \
+              --renderer-num-workers 4 \
+              --prefill-schedule-interval 1 \
+              --data-parallel-size 32 \
+              --data-parallel-size-local 4 \
+              --data-parallel-address "${ROLE_HEAD_IP}" \
+              --data-parallel-rpc-port 29500 \
+              --tensor-parallel-size 1 \
+              --enable-expert-parallel \
+              --kv-cache-dtype fp8 \
+              --max-model-len 524288 \
+              --gpu-memory-utilization 0.85 \
+              --no-disable-hybrid-kv-cache-manager \
+              --enable-prompt-tokens-details \
+              --enable-prefix-caching \
+              --prefix-cache-retention-interval 1024 \
+              --no-async-scheduling \
+              --max-num-seqs 64 \
+              --max-num-batched-tokens 2048 \
+              --compilation-config '{"compile_sizes": [2048]}' \
+              --num-gpu-blocks-override 2048 \
+              --kv-transfer-config '{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579}' \
+              --api-server-count 8 \
+              --host 0.0.0.0 \
+              --port 8400 2>&1 | tee "${LOG}"
+          env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: http
+            containerPort: 8400
+          resources:
+            limits:
+              google.com/tpu: "4"
+            requests:
+              google.com/tpu: "4"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8400
+            initialDelaySeconds: 120
+            periodSeconds: 15
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm
+        volumes:
+        # Memory-backed /dev/shm holds temporary 475 GiB checkpoint shards (freed post-load) and XLA caches.
+        - name: dshm
+          emptyDir:
+            medium: Memory
+    workerTemplate:
+      metadata:
+        labels:
+          app: vllm-dsv41-flash-prefill
+          role: worker
+      spec:
+        hostNetwork: true
+        dnsPolicy: ClusterFirstWithHostNet
+        enableServiceLinks: false
+        nodeSelector:
+          cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+          cloud.google.com/gke-tpu-topology: 4x8
+        tolerations:
+        - key: "google.com/tpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+        containers:
+        - name: vllm-torchtpu
+          image: <REGISTRY>/vllm-tpu:dsv41-v6e-1p1d
+          imagePullPolicy: Always
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-c"]
+          args:
+          - |
+            set -euo pipefail
+            ulimit -c 0 || true
+            ulimit -n 65536 || true
+            sysctl -w vm.max_map_count=8388608 >/dev/null 2>&1 || true
+            if [[ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]]; then
+              echo 2000000 > /sys/module/vfio_iommu_type1/parameters/dma_entry_limit 2>/dev/null || true
+            fi
+
+            ROLE="prefill"
+            : "${LWS_WORKER_INDEX:?LWS_WORKER_INDEX must be set by LeaderWorkerSet}"
+            : "${LWS_LEADER_ADDRESS:?LWS_LEADER_ADDRESS must be set by LeaderWorkerSet}"
+            : "${POD_IP:?POD_IP must be injected via Kubernetes downward API}"
+            NODE_RANK="${LWS_WORKER_INDEX}"
+            MODEL_URI="gs://<YOUR_GCS_MODEL_BUCKET>/DeepSeek-V4.1-Flash"
+            CKPT="/dev/shm/DeepSeek-V4.1-Flash"
+            LOG="/dev/shm/vllm_prefill_node${NODE_RANK}.log"
+            B="/workspace/vllm-torchtpu/benchmarks/dsv41_tpu7x"
+            MOCK_META_PORT=18080
+
+            ROLE_HEAD_IP="$(python3 - "${LWS_LEADER_ADDRESS}" <<'PYEOF'
+            import re, socket, sys, time
+            host = sys.argv[1]
+            deadline = time.monotonic() + 1800.0
+            while True:
+              try:
+                ip = socket.gethostbyname(host)
+                if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$", ip):
+                  print(ip)
+                  sys.exit(0)
+              except OSError:
+                pass
+              if time.monotonic() >= deadline:
+                print(f"ERROR: Failed to resolve {host} within 1800s", file=sys.stderr)
+                sys.exit(1)
+              time.sleep(2)
+            PYEOF
+            )"
+
+            python3 - "${B}/support/mock_metadata.py" /workspace/mock_metadata.py "${MOCK_META_PORT}" <<'PYEOF'
+            import pathlib, sys
+            src = pathlib.Path(sys.argv[1]).read_text()
+            port = int(sys.argv[3])
+            dst = src.replace("port=80", f"port={port}").replace("server_address = ('', port)", "server_address = ('127.0.0.1', port)")
+            assert f"port={port}" in dst and "'127.0.0.1'" in dst
+            pathlib.Path(sys.argv[2]).write_text(dst)
+            PYEOF
+
+            python3 - "${B}/support/metadata_hook.c" /tmp/metadata_hook_pd.c "${MOCK_META_PORT}" <<'PYEOF'
+            import pathlib, sys
+            src = pathlib.Path(sys.argv[1]).read_text()
+            port = int(sys.argv[3])
+            dst = src.replace("htons(80)", f"htons({port})")
+            assert f"htons({port})" in dst
+            pathlib.Path(sys.argv[2]).write_text(dst)
+            PYEOF
+            gcc -shared -fPIC -O2 -o /workspace/metadata_hook.so /tmp/metadata_hook_pd.c -ldl
+
+            mkdir -p /workspace/sitecustomize_bench
+            cp "${B}/scripts/pd/sitecustomize_pd.py" /workspace/sitecustomize_bench/sitecustomize.py
+            cp "${B}/support/sitecustomize_bench/decode_bench_seeding.py" /workspace/sitecustomize_bench/
+            [[ -e /workspace/vllm ]] || ln -s /workspace/vllm-torchtpu/vllm /workspace/vllm
+
+            LD_PRELOAD="" python3 /workspace/mock_metadata.py > /workspace/mock_metadata.log 2>&1 &
+            sleep 1
+            curl -sf -H "Metadata-Flavor: Google" "http://127.0.0.1:${MOCK_META_PORT}/computeMetadata/v1/project/project-id" >/dev/null
+
+            mkdir -p "${CKPT}" /dev/shm/tmp
+            for ckpt_try in 1 2 3 4 5 6 7 8; do
+              rm -f "${CKPT}"/*.gstmp 2>/dev/null || true
+              if CLOUDSDK_STORAGE_SLICED_OBJECT_DOWNLOAD_MAX_COMPONENTS=4 \
+                 gcloud storage cp -n -c "${MODEL_URI}/*.json" "${MODEL_URI}/*.jinja" "${MODEL_URI}/model-*-of-00048.safetensors" "${CKPT}/"; then
+                n_shards=$(ls "${CKPT}"/model-*-of-00048.safetensors 2>/dev/null | wc -l)
+                if [[ "${n_shards}" == "48" && -s "${CKPT}/config.json" && -s "${CKPT}/tokenizer.json" ]]; then
+                  break
+                fi
+              fi
+              sleep $(( 15 + (NODE_RANK * 3) ))
+            done
+            CLOUDSDK_STORAGE_SLICED_OBJECT_DOWNLOAD_MAX_COMPONENTS=4 \
+              gcloud storage cp -n -r "${MODEL_URI}/encoding" "${CKPT}/" || true
+            n_shards=$(ls "${CKPT}"/model-*-of-00048.safetensors 2>/dev/null | wc -l)
+            [[ "${n_shards}" == "48" && -s "${CKPT}/config.json" && -s "${CKPT}/tokenizer.json" ]] || { echo "ERROR: checkpoint incomplete (${n_shards}/48)" >&2; exit 1; }
+
+            : > "${LOG}"
+            (
+              set +e
+              while sleep 10; do
+                c=$(grep -c 'Memory statistics |' "${LOG}" 2>/dev/null || true)
+                if [[ "${c:-0}" -ge 4 ]]; then
+                  rm -f "${CKPT}"/*.safetensors "${CKPT}"/.done_*
+                  echo "[ckpt-watch] Freed /dev/shm safetensors after ${c} ranks reported Memory statistics." >&2
+                  exit 0
+                fi
+              done
+            ) &
+
+            CACHE_ROOT="/dev/shm/pd_cache_${ROLE}"
+            mkdir -p "${CACHE_ROOT}"/{vllm,xla,inductor,tmp,plan_dump}
+            rm -rf /dev/shm/psm_* /dev/shm/sem.* /tmp/libengram_gather_omp_*.so 2>/dev/null || true
+
+            export MEGASCALE_COORDINATOR_ADDRESS="" MEGASCALE_NUM_SLICES="" MEGASCALE_PORT="" MEGASCALE_SLICE_ID=""
+            export TPU_PROCESS_ADDRESSES="" TPU_PROCESS_PORT="" TPU_WORKER_HOSTNAMES=""
+            unset TPU_WORKER_ID TPU_VISIBLE_CHIPS TPU_RUNTIME_METRICS_PORTS VBAR_CONTROL_SERVICE_URL TPU_TOPOLOGY_WRAP TPU_TOPOLOGY_ALT || true
+            unset TPU_HOST_BOUNDS HOST_BOUNDS TPU_TOPOLOGY TOPOLOGY TPU_CHIPS_PER_HOST_BOUNDS CHIPS_PER_HOST_BOUNDS TPU_ACCELERATOR_TYPE TPU_VISIBLE_DEVICES || true
+            unset TORCH_TPU_SLICEBUILDER_ADDRESSES MASTER_ADDR MASTER_PORT TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL || true
+
+            export TPU_MULTIHOST_BACKEND=mp TPU_SKIP_MDS_QUERY=1
+            export VLLM_HOST_IP="${POD_IP}"
+            export TORCH_TPU_DP_MASTER_PORT=29700
+            export TORCH_TPU_BASE_PORT=8070
+            [ -S /var/run/tpu-plugin/vbar.sock ] && export VBAR_CONTROL_SERVICE_URL="unix:///var/run/tpu-plugin/vbar.sock"
+            export GCE_METADATA_HOST="127.0.0.1:${MOCK_META_PORT}"
+            export GCE_METADATA_IP="169.254.169.254"
+            export GOOGLE_CLOUD_PROJECT="dsv41-local" GCLOUD_PROJECT="dsv41-local"
+            export LD_PRELOAD=/workspace/metadata_hook.so
+
+            export VLLM_CACHE_ROOT="${CACHE_ROOT}/vllm"
+            export VLLM_XLA_CACHE_PATH="${CACHE_ROOT}/xla"
+            export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${CACHE_ROOT}/xla"
+            export TORCHINDUCTOR_CACHE_DIR="${CACHE_ROOT}/inductor"
+            export TMPDIR="${CACHE_ROOT}/tmp"
+            export VLLM_ENGINE_READY_TIMEOUT_S=7200
+            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1200
+            export OMP_NUM_THREADS=6 GOMP_SPINCOUNT=1000
+            export USE_PHASED_PROFILER=false VLLM_LOG_POST_WARMUP_HBM=1
+            export VLLM_PLUGINS=torchtpu,torchtpu_layers VLLM_SERVER_DEV_MODE=1
+            export PYTHONPATH="/workspace/sitecustomize_bench:/workspace/vllm:/workspace/vllm-torchtpu/src"
+            export TORCHINDUCTOR_AUTOGRAD_CACHE=0 SPEC_WARMUP=0 VLLM_SPEC_WARMUP=0
+            export PYTHONFAULTHANDLER=1 PYTHONUNBUFFERED=1
+
+            export DSV41_TPU_GEN=v6e
+            export VLLM_TPU_SC_LANES=8 VLLM_TPU_SC_TILE_WORDS=65536
+            export MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE=1
+            export VLLM_TPU_MOE_FP4_B11=1
+            export VLLM_DSV41_STREAMIDX_SCHED_GROUPS=0
+            export TPU_ROPE_CACHE_TRUNCATE=1 TPU_ROPE_CACHE_ROW_MAJOR=1
+            export TPU_MOE_COLLECTION_CHUNK_SIZE=8192 VLLM_TPU_FAST_TOKEN_SUBSTITUTION=0
+            export ENABLE_CONNECTOR=0 ENABLE_DECODE_BENCH_CONNECTOR=0
+            export USE_MOE_FUSED_EP_KERNEL=1 MOE_FUSED_EP_KERNEL_IMPL=v2 MOE_FUSED_EP_ENABLE_W4A8=1 MOE_FUSED_EP_V2_SHARDED_PLAN=1
+            export MOE_REQUANTIZE_BLOCK_SIZE=512 TPU_MOE_DENSE_EXPERT_THRESHOLD=0
+            export VLLM_TPU_MOE_FP8_DISPATCH=1 VLLM_DSV41_MOE_EP_V2_ALL39=0
+            export VLLM_DSV41_MOE_EP_V2_MAX_LOCAL_TOKENS=16384 TPU_MOE_SKIP_PADDED_TOKENS=0
+            export TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false
+            export VLLM_DSV41_MOE_FP4_PATH_C_MAX_TOKENS=0 VLLM_DSV41_MOE_FP4_GMM1_FP8=0
+            export VLLM_DSV41_INDEXER_CAND_READ_16K=0 VLLM_DSV41_DECODER_TP_ATTN_VERIFY=0 VLLM_DSV41_DECODER_TP_ATTN_MIN_TOKENS=999999
+            export VLLM_DSV41_CSA_UNION=0 VLLM_DSV41_CSA_UNION_SC=0 VLLM_DSV41_CSA_UNION_VERIFY_BQ=6 VLLM_DSV41_CSA_UNION_BQ=6
+            export VLLM_DSV41_CSA_UNION_M=1536 VLLM_DSV41_CSA_UNION_MAX_TOKENS=0 VLLM_DSV41_SC_UNION_MAX_BLK_SHIFT=-1
+            export VLLM_DSV41_FAST_GROUPED_ATTN=1 VLLM_DSV41_REPL_SHARED_EXPERTS=1
+            export VLLM_DSV41_ENGRAM_H2D_PREFIX=1 VLLM_DSV41_TP_SHARD_ENGRAM=0
+            export VLLM_DSV41_HYBRID_CED_DECODE=0
+            export VLLM_DSV41_TP_ATTN=0 VLLM_DSV41_TP_ATTN_MIN_TOKENS=999999 VLLM_DSV41_TP_ATTN_LOCAL_TOPK=1 VLLM_DSV41_TP_INDEXER=1
+            export VLLM_DSV41_TP_INDEXER_MIN_TOKENS=0 VLLM_DSV41_TOKEN_SHARD_MIN_TOKENS=0 VLLM_DSV41_L2_CAND_K_MIN_TOKENS=0 VLLM_DSV41_ULYSSES_MIN_TOKENS=0
+            export VLLM_DSV41_HOIST_CSA_GATHER=0 VLLM_DSV41_HOIST_CSA_MAX_TOKENS=0
+            export VLLM_DSV41_FUSED_SEAM_QUANT=1 VLLM_DSV41_FUSED_Q_ROPE=1
+            export VLLM_DSV41_DSPARK_SHARDED_CTX_KV=1 TPU_DEEPSEEK_V41_ENGRAM_DEBUG_VERIFY=0
+            export VLLM_SPLIT_TOKENIZE_MIN_CHARS=65536
+
+            export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 TPU_RAIDEN_DSV4_ADMISSION=1
+            export TPU_KV_RESHARD_TRANSPORT=raiden TPU_RAIDEN_TRANSFER_PARALLELISM=1
+            export TPU_ENABLE_D2H_TRANSFER=1 TPU_HMA_D2H_COPY_IMPL=device_put
+            export TPU_HMA_MIN_DONE_RECVING_BATCH=1 TPU_HMA_MAX_DONE_RECVING_BATCH=1
+            export TPU_HMA_MAX_INFLIGHT_D2H_SENDS=1 TPU_HMA_MAX_INFLIGHT_PULLS=8
+            export TPU_MAX_HOST_KV_BUFFER_SIZE=64 TPU_P2P_WAIT_PULL_TIMEOUT=600
+            export TPU_KV_SHM_POOL_GB=16
+            export TPU_SIDE_CHANNEL_PORT=9600
+            export TPU_RAIDEN_PLAN_DUMP_DIR="${CACHE_ROOT}/plan_dump"
+            export TPU_RAIDEN_RESHARD_IMPL=store
+            export TPU_RAIDEN_ADVERTISE_HOST="${POD_IP}"
+            export TPU_RAIDEN_RESHARD_PORT_BASE=27000
+            export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE=27200
+            export TPU_KV_TRANSFER_PORT=9100
+            export TPU_RAIDEN_JOB_NAME=prefill
+            export TPU_RAIDEN_ENGINE_ID=prefill-engine-dsv41-v6e
+            export TPU_KV_TRANSFER_NAMESPACE=prefill_dsv41_v6e
+            export TPU_RAIDEN_POOL_TAGS_PER_LAYER=1
+            export TPU_RAIDEN_DSV4_MAX_TRANSFER_LAYER=20
+            export VLLM_DSV41_PD_HANDOFF_TAIL_TOKENS=128
+
+            export VLLM_DSV41_CED=1
+            export VLLM_DSV41_PURE_20L_PREFILL=1
+            export VLLM_DSV41_MOE_V2_SUBCHANNEL_FP8=0
+            export VLLM_DSV41_MOE_V2_WIRE_BF16_MAX_TOKENS=-1
+            export VLLM_DSV41_MOE_V2_REQUANTIZE=1
+            export VLLM_TPU_MOE_MAX_CAPACITY=512
+            export VLLM_DSV41_MOE_V2_CAPACITY=512
+            export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --xla_tpu_no_crash_on_oom=false --xla_tpu_scheduler_percent_shared_memory_limit=100 --xla_tpu_enable_scheduler_memory_pressure_tracking=true --xla_tpu_scheduling_annotation_deannotate_unsupported_groups=true --xla_tpu_offload_gather_to_sparsecore=true --xla_tpu_enable_offloading_scatter_to_sparsecore=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true --xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=524288 --xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=true --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=false"
+
+            vllm serve "${CKPT}" \
+              --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
+              --trust-remote-code \
+              --renderer-num-workers 4 \
+              --prefill-schedule-interval 1 \
+              --data-parallel-size 32 \
+              --data-parallel-size-local 4 \
+              --data-parallel-address "${ROLE_HEAD_IP}" \
+              --data-parallel-rpc-port 29500 \
+              --tensor-parallel-size 1 \
+              --enable-expert-parallel \
+              --kv-cache-dtype fp8 \
+              --max-model-len 524288 \
+              --gpu-memory-utilization 0.85 \
+              --no-disable-hybrid-kv-cache-manager \
+              --enable-prompt-tokens-details \
+              --enable-prefix-caching \
+              --prefix-cache-retention-interval 1024 \
+              --no-async-scheduling \
+              --max-num-seqs 64 \
+              --max-num-batched-tokens 2048 \
+              --compilation-config '{"compile_sizes": [2048]}' \
+              --num-gpu-blocks-override 2048 \
+              --kv-transfer-config '{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579}' \
+              --headless \
+              --data-parallel-start-rank $((NODE_RANK * 4)) 2>&1 | tee "${LOG}"
+          env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          resources:
+            limits:
+              google.com/tpu: "4"
+            requests:
+              google.com/tpu: "4"
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm
+        volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-dsv41-flash-prefill-service
+  namespace: vllm-dsv41-flash
+spec:
+  selector:
+    app: vllm-dsv41-flash-prefill
+    role: leader
+  type: ClusterIP
+  ports:
+  - name: http
+    protocol: TCP
+    port: 8400
+    targetPort: 8400
+---
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: vllm-dsv41-flash-decode
+  namespace: vllm-dsv41-flash
+  annotations:
+    leaderworkerset.sigs.k8s.io/exclusive-topology: cloud.google.com/gke-nodepool
+spec:
+  replicas: 1
+  leaderWorkerTemplate:
+    size: 8
+    restartPolicy: RecreateGroupOnPodRestart
+    leaderTemplate:
+      metadata:
+        labels:
+          app: vllm-dsv41-flash-decode
+          role: leader
+      spec:
+        hostNetwork: true
+        dnsPolicy: ClusterFirstWithHostNet
+        enableServiceLinks: false
+        nodeSelector:
+          cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+          cloud.google.com/gke-tpu-topology: 4x8
+        tolerations:
+        - key: "google.com/tpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+        containers:
+        - name: vllm-torchtpu
+          image: <REGISTRY>/vllm-tpu:dsv41-v6e-1p1d
+          imagePullPolicy: Always
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-c"]
+          args:
+          - |
+            set -euo pipefail
+            ulimit -c 0 || true
+            ulimit -n 65536 || true
+            sysctl -w vm.max_map_count=8388608 >/dev/null 2>&1 || true
+            if [[ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]]; then
+              echo 2000000 > /sys/module/vfio_iommu_type1/parameters/dma_entry_limit 2>/dev/null || true
+            fi
+
+            ROLE="decode"
+            NODE_RANK=0
+            : "${POD_IP:?POD_IP must be injected via Kubernetes downward API}"
+            ROLE_HEAD_IP="${POD_IP}"
+            MODEL_URI="gs://<YOUR_GCS_MODEL_BUCKET>/DeepSeek-V4.1-Flash"
+            CKPT="/dev/shm/DeepSeek-V4.1-Flash"
+            LOG="/dev/shm/vllm_decode_node0.log"
+            B="/workspace/vllm-torchtpu/benchmarks/dsv41_tpu7x"
+            MOCK_META_PORT=18080
+
+            python3 - "${B}/support/mock_metadata.py" /workspace/mock_metadata.py "${MOCK_META_PORT}" <<'PYEOF'
+            import pathlib, sys
+            src = pathlib.Path(sys.argv[1]).read_text()
+            port = int(sys.argv[3])
+            dst = src.replace("port=80", f"port={port}").replace("server_address = ('', port)", "server_address = ('127.0.0.1', port)")
+            assert f"port={port}" in dst and "'127.0.0.1'" in dst
+            pathlib.Path(sys.argv[2]).write_text(dst)
+            PYEOF
+
+            python3 - "${B}/support/metadata_hook.c" /tmp/metadata_hook_pd.c "${MOCK_META_PORT}" <<'PYEOF'
+            import pathlib, sys
+            src = pathlib.Path(sys.argv[1]).read_text()
+            port = int(sys.argv[3])
+            dst = src.replace("htons(80)", f"htons({port})")
+            assert f"htons({port})" in dst
+            pathlib.Path(sys.argv[2]).write_text(dst)
+            PYEOF
+            gcc -shared -fPIC -O2 -o /workspace/metadata_hook.so /tmp/metadata_hook_pd.c -ldl
+
+            mkdir -p /workspace/sitecustomize_bench
+            cp "${B}/scripts/pd/sitecustomize_pd.py" /workspace/sitecustomize_bench/sitecustomize.py
+            cp "${B}/support/sitecustomize_bench/decode_bench_seeding.py" /workspace/sitecustomize_bench/
+            [[ -e /workspace/vllm ]] || ln -s /workspace/vllm-torchtpu/vllm /workspace/vllm
+
+            LD_PRELOAD="" python3 /workspace/mock_metadata.py > /workspace/mock_metadata.log 2>&1 &
+            sleep 1
+            curl -sf -H "Metadata-Flavor: Google" "http://127.0.0.1:${MOCK_META_PORT}/computeMetadata/v1/project/project-id" >/dev/null
+
+            mkdir -p "${CKPT}" /dev/shm/tmp
+            for ckpt_try in 1 2 3 4 5 6 7 8; do
+              rm -f "${CKPT}"/*.gstmp 2>/dev/null || true
+              if CLOUDSDK_STORAGE_SLICED_OBJECT_DOWNLOAD_MAX_COMPONENTS=4 \
+                 gcloud storage cp -n -c "${MODEL_URI}/*.json" "${MODEL_URI}/*.jinja" "${MODEL_URI}/model-*-of-00048.safetensors" "${CKPT}/"; then
+                n_shards=$(ls "${CKPT}"/model-*-of-00048.safetensors 2>/dev/null | wc -l)
+                if [[ "${n_shards}" == "48" && -s "${CKPT}/config.json" && -s "${CKPT}/tokenizer.json" ]]; then
+                  break
+                fi
+              fi
+              sleep $(( 15 + (NODE_RANK * 3) ))
+            done
+            CLOUDSDK_STORAGE_SLICED_OBJECT_DOWNLOAD_MAX_COMPONENTS=4 \
+              gcloud storage cp -n -r "${MODEL_URI}/encoding" "${CKPT}/" || true
+            n_shards=$(ls "${CKPT}"/model-*-of-00048.safetensors 2>/dev/null | wc -l)
+            [[ "${n_shards}" == "48" && -s "${CKPT}/config.json" && -s "${CKPT}/tokenizer.json" ]] || { echo "ERROR: checkpoint incomplete (${n_shards}/48)" >&2; exit 1; }
+
+            : > "${LOG}"
+            (
+              set +e
+              while sleep 10; do
+                c=$(grep -c 'Memory statistics |' "${LOG}" 2>/dev/null || true)
+                if [[ "${c:-0}" -ge 4 ]]; then
+                  rm -f "${CKPT}"/*.safetensors "${CKPT}"/.done_*
+                  echo "[ckpt-watch] Freed /dev/shm safetensors after ${c} ranks reported Memory statistics." >&2
+                  exit 0
+                fi
+              done
+            ) &
+
+            CACHE_ROOT="/dev/shm/pd_cache_${ROLE}"
+            mkdir -p "${CACHE_ROOT}"/{vllm,xla,inductor,tmp,plan_dump}
+            rm -rf /dev/shm/psm_* /dev/shm/sem.* /tmp/libengram_gather_omp_*.so 2>/dev/null || true
+
+            export MEGASCALE_COORDINATOR_ADDRESS="" MEGASCALE_NUM_SLICES="" MEGASCALE_PORT="" MEGASCALE_SLICE_ID=""
+            export TPU_PROCESS_ADDRESSES="" TPU_PROCESS_PORT="" TPU_WORKER_HOSTNAMES=""
+            unset TPU_WORKER_ID TPU_VISIBLE_CHIPS TPU_RUNTIME_METRICS_PORTS VBAR_CONTROL_SERVICE_URL TPU_TOPOLOGY_WRAP TPU_TOPOLOGY_ALT || true
+            unset TPU_HOST_BOUNDS HOST_BOUNDS TPU_TOPOLOGY TOPOLOGY TPU_CHIPS_PER_HOST_BOUNDS CHIPS_PER_HOST_BOUNDS TPU_ACCELERATOR_TYPE TPU_VISIBLE_DEVICES || true
+            unset TORCH_TPU_SLICEBUILDER_ADDRESSES MASTER_ADDR MASTER_PORT TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL || true
+
+            export TPU_MULTIHOST_BACKEND=mp TPU_SKIP_MDS_QUERY=1
+            export VLLM_HOST_IP="${POD_IP}"
+            export TORCH_TPU_DP_MASTER_PORT=29700
+            export TORCH_TPU_BASE_PORT=8070
+            [ -S /var/run/tpu-plugin/vbar.sock ] && export VBAR_CONTROL_SERVICE_URL="unix:///var/run/tpu-plugin/vbar.sock"
+            export GCE_METADATA_HOST="127.0.0.1:${MOCK_META_PORT}"
+            export GCE_METADATA_IP="169.254.169.254"
+            export GOOGLE_CLOUD_PROJECT="dsv41-local" GCLOUD_PROJECT="dsv41-local"
+            export LD_PRELOAD=/workspace/metadata_hook.so
+
+            export VLLM_CACHE_ROOT="${CACHE_ROOT}/vllm"
+            export VLLM_XLA_CACHE_PATH="${CACHE_ROOT}/xla"
+            export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${CACHE_ROOT}/xla"
+            export TORCHINDUCTOR_CACHE_DIR="${CACHE_ROOT}/inductor"
+            export TMPDIR="${CACHE_ROOT}/tmp"
+            export VLLM_ENGINE_READY_TIMEOUT_S=7200
+            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1200
+            export OMP_NUM_THREADS=6 GOMP_SPINCOUNT=1000
+            export USE_PHASED_PROFILER=false VLLM_LOG_POST_WARMUP_HBM=1
+            export VLLM_PLUGINS=torchtpu,torchtpu_layers VLLM_SERVER_DEV_MODE=1
+            export PYTHONPATH="/workspace/sitecustomize_bench:/workspace/vllm:/workspace/vllm-torchtpu/src"
+            export TORCHINDUCTOR_AUTOGRAD_CACHE=0 SPEC_WARMUP=0 VLLM_SPEC_WARMUP=0
+            export PYTHONFAULTHANDLER=1 PYTHONUNBUFFERED=1
+
+            # TPU v6e + DeepSeek-V4.1 common tuning (B11=1 + ENGRAM_H2D_PREFIX=1 verified)
+            export DSV41_TPU_GEN=v6e
+            export VLLM_TPU_SC_LANES=8 VLLM_TPU_SC_TILE_WORDS=65536
+            export MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE=1
+            export VLLM_TPU_MOE_FP4_B11=1
+            export VLLM_DSV41_STREAMIDX_SCHED_GROUPS=0
+            export TPU_ROPE_CACHE_TRUNCATE=1 TPU_ROPE_CACHE_ROW_MAJOR=1
+            export TPU_MOE_COLLECTION_CHUNK_SIZE=8192 VLLM_TPU_FAST_TOKEN_SUBSTITUTION=0
+            export ENABLE_CONNECTOR=0 ENABLE_DECODE_BENCH_CONNECTOR=0
+            export USE_MOE_FUSED_EP_KERNEL=1 MOE_FUSED_EP_KERNEL_IMPL=v2 MOE_FUSED_EP_ENABLE_W4A8=1 MOE_FUSED_EP_V2_SHARDED_PLAN=1
+            export MOE_REQUANTIZE_BLOCK_SIZE=512 TPU_MOE_DENSE_EXPERT_THRESHOLD=0
+            export VLLM_TPU_MOE_FP8_DISPATCH=1 VLLM_DSV41_MOE_EP_V2_ALL39=0
+            export VLLM_DSV41_MOE_EP_V2_MAX_LOCAL_TOKENS=16384 TPU_MOE_SKIP_PADDED_TOKENS=0
+            export TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false
+            export VLLM_DSV41_MOE_FP4_PATH_C_MAX_TOKENS=0 VLLM_DSV41_MOE_FP4_GMM1_FP8=0
+            export VLLM_DSV41_INDEXER_CAND_READ_16K=0 VLLM_DSV41_DECODER_TP_ATTN_VERIFY=0 VLLM_DSV41_DECODER_TP_ATTN_MIN_TOKENS=999999
+            export VLLM_DSV41_CSA_UNION=0 VLLM_DSV41_CSA_UNION_SC=0 VLLM_DSV41_CSA_UNION_VERIFY_BQ=6 VLLM_DSV41_CSA_UNION_BQ=6
+            export VLLM_DSV41_CSA_UNION_M=1536 VLLM_DSV41_CSA_UNION_MAX_TOKENS=0 VLLM_DSV41_SC_UNION_MAX_BLK_SHIFT=-1
+            export VLLM_DSV41_FAST_GROUPED_ATTN=1 VLLM_DSV41_REPL_SHARED_EXPERTS=1
+            export VLLM_DSV41_ENGRAM_H2D_PREFIX=1 VLLM_DSV41_TP_SHARD_ENGRAM=0
+            export VLLM_DSV41_HYBRID_CED_DECODE=0
+            export VLLM_DSV41_TP_ATTN=0 VLLM_DSV41_TP_ATTN_MIN_TOKENS=999999 VLLM_DSV41_TP_ATTN_LOCAL_TOPK=1 VLLM_DSV41_TP_INDEXER=1
+            export VLLM_DSV41_TP_INDEXER_MIN_TOKENS=0 VLLM_DSV41_TOKEN_SHARD_MIN_TOKENS=0 VLLM_DSV41_L2_CAND_K_MIN_TOKENS=0 VLLM_DSV41_ULYSSES_MIN_TOKENS=0
+            export VLLM_DSV41_HOIST_CSA_GATHER=0 VLLM_DSV41_HOIST_CSA_MAX_TOKENS=0
+            export VLLM_DSV41_FUSED_SEAM_QUANT=1 VLLM_DSV41_FUSED_Q_ROPE=1
+            export VLLM_DSV41_DSPARK_SHARDED_CTX_KV=1 TPU_DEEPSEEK_V41_ENGRAM_DEBUG_VERIFY=0
+            export VLLM_SPLIT_TOKENIZE_MIN_CHARS=65536
+
+            # Raiden Stage-3 40L KV consumer configuration
+            export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 TPU_RAIDEN_DSV4_ADMISSION=1
+            export TPU_KV_RESHARD_TRANSPORT=raiden TPU_RAIDEN_TRANSFER_PARALLELISM=1
+            export TPU_ENABLE_D2H_TRANSFER=1 TPU_HMA_D2H_COPY_IMPL=device_put
+            export TPU_HMA_MIN_DONE_RECVING_BATCH=1 TPU_HMA_MAX_DONE_RECVING_BATCH=1
+            export TPU_HMA_MAX_INFLIGHT_D2H_SENDS=1 TPU_HMA_MAX_INFLIGHT_PULLS=8
+            export TPU_MAX_HOST_KV_BUFFER_SIZE=64 TPU_P2P_WAIT_PULL_TIMEOUT=600
+            export TPU_KV_SHM_POOL_GB=16
+            export TPU_SIDE_CHANNEL_PORT=9600
+            export TPU_RAIDEN_PLAN_DUMP_DIR="${CACHE_ROOT}/plan_dump"
+            export TPU_RAIDEN_RESHARD_IMPL=store
+            export TPU_RAIDEN_ADVERTISE_HOST="${POD_IP}"
+            export TPU_RAIDEN_RESHARD_PORT_BASE=27000
+            export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE=27200
+            export TPU_KV_TRANSFER_PORT=9200
+            export TPU_RAIDEN_JOB_NAME=decode
+            export TPU_RAIDEN_ENGINE_ID=decode-engine-dsv41-v6e
+            export TPU_KV_TRANSFER_NAMESPACE=decode_dsv41_v6e
+            export TPU_RAIDEN_POOL_TAGS_PER_LAYER=1
+            export TPU_RAIDEN_DSV4_MAX_TRANSFER_LAYER=20
+            export VLLM_DSV41_PD_HANDOFF_TAIL_TOKENS=128
+
+            # Decode 40L + Probabilistic DSpark K=5 tuning
+            export VLLM_DSV41_CED=0
+            export VLLM_DSV41_PURE_20L_PREFILL=0
+            export VLLM_SPEC_DECODE_TOKENS=5
+            export VLLM_TPU_MOE_MAX_CAPACITY=512
+            export VLLM_DSV41_MOE_V2_CAPACITY=512
+            export VLLM_DSV41_CSA_FUSED_MAX_TOKENS=768
+            export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --xla_tpu_no_crash_on_oom=false --xla_tpu_scheduler_percent_shared_memory_limit=100 --xla_tpu_enable_scheduler_memory_pressure_tracking=true --xla_tpu_scheduling_annotation_deannotate_unsupported_groups=true --xla_tpu_offload_gather_to_sparsecore=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true --xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=524288 --xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=true --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=true"
+
+            vllm serve "${CKPT}" \
+              --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
+              --trust-remote-code \
+              --renderer-num-workers 4 \
+              --prefill-schedule-interval 1 \
+              --data-parallel-size 32 \
+              --data-parallel-size-local 4 \
+              --data-parallel-address "${ROLE_HEAD_IP}" \
+              --data-parallel-rpc-port 29500 \
+              --tensor-parallel-size 1 \
+              --enable-expert-parallel \
+              --kv-cache-dtype fp8 \
+              --max-model-len 524288 \
+              --gpu-memory-utilization 0.85 \
+              --no-disable-hybrid-kv-cache-manager \
+              --enable-prompt-tokens-details \
+              --no-enable-prefix-caching \
+              --async-scheduling \
+              --max-num-seqs 32 \
+              --max-num-batched-tokens 768 \
+              --speculative-config '{"method": "dspark", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic"}' \
+              --compilation-config '{"compile_sizes": [16, 48, 96, 192, 384, 512, 768]}' \
+              --kv-transfer-config '{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer","kv_port":14579}' \
+              --api-server-count 8 \
+              --host 0.0.0.0 \
+              --port 9800 2>&1 | tee "${LOG}"
+          env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          ports:
+          - name: http
+            containerPort: 9800
+          resources:
+            limits:
+              google.com/tpu: "4"
+            requests:
+              google.com/tpu: "4"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 9800
+            initialDelaySeconds: 300
+            periodSeconds: 15
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm
+        volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+    workerTemplate:
+      metadata:
+        labels:
+          app: vllm-dsv41-flash-decode
+          role: worker
+      spec:
+        hostNetwork: true
+        dnsPolicy: ClusterFirstWithHostNet
+        enableServiceLinks: false
+        nodeSelector:
+          cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+          cloud.google.com/gke-tpu-topology: 4x8
+        tolerations:
+        - key: "google.com/tpu"
+          operator: "Exists"
+          effect: "NoSchedule"
+        containers:
+        - name: vllm-torchtpu
+          image: <REGISTRY>/vllm-tpu:dsv41-v6e-1p1d
+          imagePullPolicy: Always
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-c"]
+          args:
+          - |
+            set -euo pipefail
+            ulimit -c 0 || true
+            ulimit -n 65536 || true
+            sysctl -w vm.max_map_count=8388608 >/dev/null 2>&1 || true
+            if [[ -w /sys/module/vfio_iommu_type1/parameters/dma_entry_limit ]]; then
+              echo 2000000 > /sys/module/vfio_iommu_type1/parameters/dma_entry_limit 2>/dev/null || true
+            fi
+
+            ROLE="decode"
+            : "${LWS_WORKER_INDEX:?LWS_WORKER_INDEX must be set by LeaderWorkerSet}"
+            : "${LWS_LEADER_ADDRESS:?LWS_LEADER_ADDRESS must be set by LeaderWorkerSet}"
+            : "${POD_IP:?POD_IP must be injected via Kubernetes downward API}"
+            NODE_RANK="${LWS_WORKER_INDEX}"
+            MODEL_URI="gs://<YOUR_GCS_MODEL_BUCKET>/DeepSeek-V4.1-Flash"
+            CKPT="/dev/shm/DeepSeek-V4.1-Flash"
+            LOG="/dev/shm/vllm_decode_node${NODE_RANK}.log"
+            B="/workspace/vllm-torchtpu/benchmarks/dsv41_tpu7x"
+            MOCK_META_PORT=18080
+
+            ROLE_HEAD_IP="$(python3 - "${LWS_LEADER_ADDRESS}" <<'PYEOF'
+            import re, socket, sys, time
+            host = sys.argv[1]
+            deadline = time.monotonic() + 1800.0
+            while True:
+              try:
+                ip = socket.gethostbyname(host)
+                if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$", ip):
+                  print(ip)
+                  sys.exit(0)
+              except OSError:
+                pass
+              if time.monotonic() >= deadline:
+                print(f"ERROR: Failed to resolve {host} within 1800s", file=sys.stderr)
+                sys.exit(1)
+              time.sleep(2)
+            PYEOF
+            )"
+
+            python3 - "${B}/support/mock_metadata.py" /workspace/mock_metadata.py "${MOCK_META_PORT}" <<'PYEOF'
+            import pathlib, sys
+            src = pathlib.Path(sys.argv[1]).read_text()
+            port = int(sys.argv[3])
+            dst = src.replace("port=80", f"port={port}").replace("server_address = ('', port)", "server_address = ('127.0.0.1', port)")
+            assert f"port={port}" in dst and "'127.0.0.1'" in dst
+            pathlib.Path(sys.argv[2]).write_text(dst)
+            PYEOF
+
+            python3 - "${B}/support/metadata_hook.c" /tmp/metadata_hook_pd.c "${MOCK_META_PORT}" <<'PYEOF'
+            import pathlib, sys
+            src = pathlib.Path(sys.argv[1]).read_text()
+            port = int(sys.argv[3])
+            dst = src.replace("htons(80)", f"htons({port})")
+            assert f"htons({port})" in dst
+            pathlib.Path(sys.argv[2]).write_text(dst)
+            PYEOF
+            gcc -shared -fPIC -O2 -o /workspace/metadata_hook.so /tmp/metadata_hook_pd.c -ldl
+
+            mkdir -p /workspace/sitecustomize_bench
+            cp "${B}/scripts/pd/sitecustomize_pd.py" /workspace/sitecustomize_bench/sitecustomize.py
+            cp "${B}/support/sitecustomize_bench/decode_bench_seeding.py" /workspace/sitecustomize_bench/
+            [[ -e /workspace/vllm ]] || ln -s /workspace/vllm-torchtpu/vllm /workspace/vllm
+
+            LD_PRELOAD="" python3 /workspace/mock_metadata.py > /workspace/mock_metadata.log 2>&1 &
+            sleep 1
+            curl -sf -H "Metadata-Flavor: Google" "http://127.0.0.1:${MOCK_META_PORT}/computeMetadata/v1/project/project-id" >/dev/null
+
+            mkdir -p "${CKPT}" /dev/shm/tmp
+            for ckpt_try in 1 2 3 4 5 6 7 8; do
+              rm -f "${CKPT}"/*.gstmp 2>/dev/null || true
+              if CLOUDSDK_STORAGE_SLICED_OBJECT_DOWNLOAD_MAX_COMPONENTS=4 \
+                 gcloud storage cp -n -c "${MODEL_URI}/*.json" "${MODEL_URI}/*.jinja" "${MODEL_URI}/model-*-of-00048.safetensors" "${CKPT}/"; then
+                n_shards=$(ls "${CKPT}"/model-*-of-00048.safetensors 2>/dev/null | wc -l)
+                if [[ "${n_shards}" == "48" && -s "${CKPT}/config.json" && -s "${CKPT}/tokenizer.json" ]]; then
+                  break
+                fi
+              fi
+              sleep $(( 15 + (NODE_RANK * 3) ))
+            done
+            CLOUDSDK_STORAGE_SLICED_OBJECT_DOWNLOAD_MAX_COMPONENTS=4 \
+              gcloud storage cp -n -r "${MODEL_URI}/encoding" "${CKPT}/" || true
+            n_shards=$(ls "${CKPT}"/model-*-of-00048.safetensors 2>/dev/null | wc -l)
+            [[ "${n_shards}" == "48" && -s "${CKPT}/config.json" && -s "${CKPT}/tokenizer.json" ]] || { echo "ERROR: checkpoint incomplete (${n_shards}/48)" >&2; exit 1; }
+
+            : > "${LOG}"
+            (
+              set +e
+              while sleep 10; do
+                c=$(grep -c 'Memory statistics |' "${LOG}" 2>/dev/null || true)
+                if [[ "${c:-0}" -ge 4 ]]; then
+                  rm -f "${CKPT}"/*.safetensors "${CKPT}"/.done_*
+                  echo "[ckpt-watch] Freed /dev/shm safetensors after ${c} ranks reported Memory statistics." >&2
+                  exit 0
+                fi
+              done
+            ) &
+
+            CACHE_ROOT="/dev/shm/pd_cache_${ROLE}"
+            mkdir -p "${CACHE_ROOT}"/{vllm,xla,inductor,tmp,plan_dump}
+            rm -rf /dev/shm/psm_* /dev/shm/sem.* /tmp/libengram_gather_omp_*.so 2>/dev/null || true
+
+            export MEGASCALE_COORDINATOR_ADDRESS="" MEGASCALE_NUM_SLICES="" MEGASCALE_PORT="" MEGASCALE_SLICE_ID=""
+            export TPU_PROCESS_ADDRESSES="" TPU_PROCESS_PORT="" TPU_WORKER_HOSTNAMES=""
+            unset TPU_WORKER_ID TPU_VISIBLE_CHIPS TPU_RUNTIME_METRICS_PORTS VBAR_CONTROL_SERVICE_URL TPU_TOPOLOGY_WRAP TPU_TOPOLOGY_ALT || true
+            unset TPU_HOST_BOUNDS HOST_BOUNDS TPU_TOPOLOGY TOPOLOGY TPU_CHIPS_PER_HOST_BOUNDS CHIPS_PER_HOST_BOUNDS TPU_ACCELERATOR_TYPE TPU_VISIBLE_DEVICES || true
+            unset TORCH_TPU_SLICEBUILDER_ADDRESSES MASTER_ADDR MASTER_PORT TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL || true
+
+            export TPU_MULTIHOST_BACKEND=mp TPU_SKIP_MDS_QUERY=1
+            export VLLM_HOST_IP="${POD_IP}"
+            export TORCH_TPU_DP_MASTER_PORT=29700
+            export TORCH_TPU_BASE_PORT=8070
+            [ -S /var/run/tpu-plugin/vbar.sock ] && export VBAR_CONTROL_SERVICE_URL="unix:///var/run/tpu-plugin/vbar.sock"
+            export GCE_METADATA_HOST="127.0.0.1:${MOCK_META_PORT}"
+            export GCE_METADATA_IP="169.254.169.254"
+            export GOOGLE_CLOUD_PROJECT="dsv41-local" GCLOUD_PROJECT="dsv41-local"
+            export LD_PRELOAD=/workspace/metadata_hook.so
+
+            export VLLM_CACHE_ROOT="${CACHE_ROOT}/vllm"
+            export VLLM_XLA_CACHE_PATH="${CACHE_ROOT}/xla"
+            export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${CACHE_ROOT}/xla"
+            export TORCHINDUCTOR_CACHE_DIR="${CACHE_ROOT}/inductor"
+            export TMPDIR="${CACHE_ROOT}/tmp"
+            export VLLM_ENGINE_READY_TIMEOUT_S=7200
+            export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1200
+            export OMP_NUM_THREADS=6 GOMP_SPINCOUNT=1000
+            export USE_PHASED_PROFILER=false VLLM_LOG_POST_WARMUP_HBM=1
+            export VLLM_PLUGINS=torchtpu,torchtpu_layers VLLM_SERVER_DEV_MODE=1
+            export PYTHONPATH="/workspace/sitecustomize_bench:/workspace/vllm:/workspace/vllm-torchtpu/src"
+            export TORCHINDUCTOR_AUTOGRAD_CACHE=0 SPEC_WARMUP=0 VLLM_SPEC_WARMUP=0
+            export PYTHONFAULTHANDLER=1 PYTHONUNBUFFERED=1
+
+            export DSV41_TPU_GEN=v6e
+            export VLLM_TPU_SC_LANES=8 VLLM_TPU_SC_TILE_WORDS=65536
+            export MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE=1
+            export VLLM_TPU_MOE_FP4_B11=1
+            export VLLM_DSV41_STREAMIDX_SCHED_GROUPS=0
+            export TPU_ROPE_CACHE_TRUNCATE=1 TPU_ROPE_CACHE_ROW_MAJOR=1
+            export TPU_MOE_COLLECTION_CHUNK_SIZE=8192 VLLM_TPU_FAST_TOKEN_SUBSTITUTION=0
+            export ENABLE_CONNECTOR=0 ENABLE_DECODE_BENCH_CONNECTOR=0
+            export USE_MOE_FUSED_EP_KERNEL=1 MOE_FUSED_EP_KERNEL_IMPL=v2 MOE_FUSED_EP_ENABLE_W4A8=1 MOE_FUSED_EP_V2_SHARDED_PLAN=1
+            export MOE_REQUANTIZE_BLOCK_SIZE=512 TPU_MOE_DENSE_EXPERT_THRESHOLD=0
+            export VLLM_TPU_MOE_FP8_DISPATCH=1 VLLM_DSV41_MOE_EP_V2_ALL39=0
+            export VLLM_DSV41_MOE_EP_V2_MAX_LOCAL_TOKENS=16384 TPU_MOE_SKIP_PADDED_TOKENS=0
+            export TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false
+            export VLLM_DSV41_MOE_FP4_PATH_C_MAX_TOKENS=0 VLLM_DSV41_MOE_FP4_GMM1_FP8=0
+            export VLLM_DSV41_INDEXER_CAND_READ_16K=0 VLLM_DSV41_DECODER_TP_ATTN_VERIFY=0 VLLM_DSV41_DECODER_TP_ATTN_MIN_TOKENS=999999
+            export VLLM_DSV41_CSA_UNION=0 VLLM_DSV41_CSA_UNION_SC=0 VLLM_DSV41_CSA_UNION_VERIFY_BQ=6 VLLM_DSV41_CSA_UNION_BQ=6
+            export VLLM_DSV41_CSA_UNION_M=1536 VLLM_DSV41_CSA_UNION_MAX_TOKENS=0 VLLM_DSV41_SC_UNION_MAX_BLK_SHIFT=-1
+            export VLLM_DSV41_FAST_GROUPED_ATTN=1 VLLM_DSV41_REPL_SHARED_EXPERTS=1
+            export VLLM_DSV41_ENGRAM_H2D_PREFIX=1 VLLM_DSV41_TP_SHARD_ENGRAM=0
+            export VLLM_DSV41_HYBRID_CED_DECODE=0
+            export VLLM_DSV41_TP_ATTN=0 VLLM_DSV41_TP_ATTN_MIN_TOKENS=999999 VLLM_DSV41_TP_ATTN_LOCAL_TOPK=1 VLLM_DSV41_TP_INDEXER=1
+            export VLLM_DSV41_TP_INDEXER_MIN_TOKENS=0 VLLM_DSV41_TOKEN_SHARD_MIN_TOKENS=0 VLLM_DSV41_L2_CAND_K_MIN_TOKENS=0 VLLM_DSV41_ULYSSES_MIN_TOKENS=0
+            export VLLM_DSV41_HOIST_CSA_GATHER=0 VLLM_DSV41_HOIST_CSA_MAX_TOKENS=0
+            export VLLM_DSV41_FUSED_SEAM_QUANT=1 VLLM_DSV41_FUSED_Q_ROPE=1
+            export VLLM_DSV41_DSPARK_SHARDED_CTX_KV=1 TPU_DEEPSEEK_V41_ENGRAM_DEBUG_VERIFY=0
+            export VLLM_SPLIT_TOKENIZE_MIN_CHARS=65536
+
+            export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 TPU_RAIDEN_DSV4_ADMISSION=1
+            export TPU_KV_RESHARD_TRANSPORT=raiden TPU_RAIDEN_TRANSFER_PARALLELISM=1
+            export TPU_ENABLE_D2H_TRANSFER=1 TPU_HMA_D2H_COPY_IMPL=device_put
+            export TPU_HMA_MIN_DONE_RECVING_BATCH=1 TPU_HMA_MAX_DONE_RECVING_BATCH=1
+            export TPU_HMA_MAX_INFLIGHT_D2H_SENDS=1 TPU_HMA_MAX_INFLIGHT_PULLS=8
+            export TPU_MAX_HOST_KV_BUFFER_SIZE=64 TPU_P2P_WAIT_PULL_TIMEOUT=600
+            export TPU_KV_SHM_POOL_GB=16
+            export TPU_SIDE_CHANNEL_PORT=9600
+            export TPU_RAIDEN_PLAN_DUMP_DIR="${CACHE_ROOT}/plan_dump"
+            export TPU_RAIDEN_RESHARD_IMPL=store
+            export TPU_RAIDEN_ADVERTISE_HOST="${POD_IP}"
+            export TPU_RAIDEN_RESHARD_PORT_BASE=27000
+            export TPU_RAIDEN_STORE_DISPATCH_PORT_BASE=27200
+            export TPU_KV_TRANSFER_PORT=9200
+            export TPU_RAIDEN_JOB_NAME=decode
+            export TPU_RAIDEN_ENGINE_ID=decode-engine-dsv41-v6e
+            export TPU_KV_TRANSFER_NAMESPACE=decode_dsv41_v6e
+            export TPU_RAIDEN_POOL_TAGS_PER_LAYER=1
+            export TPU_RAIDEN_DSV4_MAX_TRANSFER_LAYER=20
+            export VLLM_DSV41_PD_HANDOFF_TAIL_TOKENS=128
+
+            export VLLM_DSV41_CED=0
+            export VLLM_DSV41_PURE_20L_PREFILL=0
+            export VLLM_SPEC_DECODE_TOKENS=5
+            export VLLM_TPU_MOE_MAX_CAPACITY=512
+            export VLLM_DSV41_MOE_V2_CAPACITY=512
+            export VLLM_DSV41_CSA_FUSED_MAX_TOKENS=768
+            export LIBTPU_INIT_ARGS="--xla_tpu_enable_diagnostic_coordinator=false --xla_tpu_no_crash_on_oom=false --xla_tpu_scheduler_percent_shared_memory_limit=100 --xla_tpu_enable_scheduler_memory_pressure_tracking=true --xla_tpu_scheduling_annotation_deannotate_unsupported_groups=true --xla_tpu_offload_gather_to_sparsecore=true --xla_tpu_enable_sparse_core_collective_offload_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true --xla_tpu_enable_sparse_core_collective_offload_all_reduce=false --xla_tpu_enable_async_collective_fusion=true --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true --xla_tpu_sparse_core_reduce_scatter_offload_min_size_in_bytes=524288 --xla_tpu_enable_sparse_core_collective_offload_nd_reduce_scatter=true --xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=true"
+
+            vllm serve "${CKPT}" \
+              --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
+              --trust-remote-code \
+              --renderer-num-workers 4 \
+              --prefill-schedule-interval 1 \
+              --data-parallel-size 32 \
+              --data-parallel-size-local 4 \
+              --data-parallel-address "${ROLE_HEAD_IP}" \
+              --data-parallel-rpc-port 29500 \
+              --tensor-parallel-size 1 \
+              --enable-expert-parallel \
+              --kv-cache-dtype fp8 \
+              --max-model-len 524288 \
+              --gpu-memory-utilization 0.85 \
+              --no-disable-hybrid-kv-cache-manager \
+              --enable-prompt-tokens-details \
+              --no-enable-prefix-caching \
+              --async-scheduling \
+              --max-num-seqs 32 \
+              --max-num-batched-tokens 768 \
+              --speculative-config '{"method": "dspark", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic"}' \
+              --compilation-config '{"compile_sizes": [16, 48, 96, 192, 384, 512, 768]}' \
+              --kv-transfer-config '{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_consumer","kv_port":14579}' \
+              --headless \
+              --data-parallel-start-rank $((NODE_RANK * 4)) 2>&1 | tee "${LOG}"
+          env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.podIP
+          resources:
+            limits:
+              google.com/tpu: "4"
+            requests:
+              google.com/tpu: "4"
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm
+        volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-dsv41-flash-decode-service
+  namespace: vllm-dsv41-flash
+spec:
+  selector:
+    app: vllm-dsv41-flash-decode
+    role: leader
+  type: ClusterIP
+  ports:
+  - name: http
+    protocol: TCP
+    port: 9800
+    targetPort: 9800
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-dsv41-flash-proxy
+  namespace: vllm-dsv41-flash
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm-dsv41-flash-proxy
+  template:
+    metadata:
+      labels:
+        app: vllm-dsv41-flash-proxy
+    spec:
+      enableServiceLinks: false
+      containers:
+      - name: toy-proxy
+        image: <REGISTRY>/vllm-tpu:dsv41-v6e-1p1d
+        imagePullPolicy: Always
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+          export PYTHONUNBUFFERED=1
+
+          PREFILL_HOST="vllm-dsv41-flash-prefill-service"
+          DECODE_HOST="vllm-dsv41-flash-decode-service"
+
+          echo "[proxy] Waiting for prefill (${PREFILL_HOST}:8400/health) and decode (${DECODE_HOST}:9800/health) to return HTTP 200..."
+          while true; do
+            p_code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "http://${PREFILL_HOST}:8400/health" || true)"
+            d_code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "http://${DECODE_HOST}:9800/health" || true)"
+            if [[ "${p_code}" == "200" && "${d_code}" == "200" ]]; then
+              echo "[proxy] Both prefill and decode services are healthy (HTTP 200). Launching toy_proxy_server.py..."
+              break
+            fi
+            echo "[proxy] Still waiting: prefill=${p_code} decode=${d_code}"
+            sleep 15
+          done
+
+          cd /workspace/vllm-torchtpu
+          exec python3 -u examples/disagg/toy_proxy_server.py \
+            --host 0.0.0.0 \
+            --port 8000 \
+            --prefiller-hosts "${PREFILL_HOST}" \
+            --prefiller-ports 8400 \
+            --prefiller-dp-size 32 \
+            --decoder-hosts "${DECODE_HOST}" \
+            --decoder-ports 9800 \
+            --decoder-dp-size 32
+        ports:
+        - name: http
+          containerPort: 8000
+        resources:
+          requests:
+            cpu: "4"
+            memory: "8Gi"
+          limits:
+            cpu: "8"
+            memory: "16Gi"
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 10
+          periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-dsv41-flash-proxy-service
+  namespace: vllm-dsv41-flash
+spec:
+  selector:
+    app: vllm-dsv41-flash-proxy
+  type: ClusterIP
+  ports:
+  - name: http
+    protocol: TCP
+    port: 8000
+    targetPort: 8000
