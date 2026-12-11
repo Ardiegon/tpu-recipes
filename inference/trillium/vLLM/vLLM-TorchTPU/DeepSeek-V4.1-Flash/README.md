@@ -28,7 +28,7 @@ To reproduce the exact verified build and benchmark numbers, use these pinned co
 
 | Component | Repository / Source | Exact Ref / Commit |
 | :---- | :---- | :---- |
-| `vllm-torchtpu` | `vllm-project/vllm-torchtpu` (base branch `cpk/dsv41-v6e`) | Tag **`dsv41-flash/v6e-1p1d-2026-12-10`** (commit `83e4c1cae18c1fe6cbc15af62dea40423ed44af9` on top of `cpk/dsv41-v6e` @ `329e72af0b2687c648e00819236e007cda8cf41c`) |
+| `vllm-torchtpu` | [`Ardiegon/vllm-torchtpu`](https://github.com/Ardiegon/vllm-torchtpu) (fork of `vllm-project/vllm-torchtpu`, base branch `cpk/dsv41-v6e`) | Tag **`dsv41-flash/v6e-1p1d-2026-12-10`** (commit `83e4c1cae18c1fe6cbc15af62dea40423ed44af9`, 2 commits on top of `cpk/dsv41-v6e` @ `329e72af0b2687c648e00819236e007cda8cf41c`) |
 | `vLLM` | `https://github.com/vllm-project/vllm` | Tag **`v0.33.0`** (`4ba787ec99`) + 4 patches in `vllm-torchtpu/benchmarks/dsv41_tpu7x/patches/vllm-v0.33.0/0001..0004` |
 | Runtime wheels | Pinned in `vllm-torchtpu/pyproject.toml` | `torch==2.13.0`, `torchvision==0.28.0`, `torch_tpu==0.2.0`, `libtpu==0.0.50`, `tpu-sync-torch==0.0.1.dev20261029081917`, `jax==0.11.2`, `jaxlib==0.11.2` |
 | Checkpoint | Hugging Face `deepseek-ai/DeepSeek-V4.1-Flash` | 48 safetensors shards (~475 GiB) |
@@ -88,7 +88,7 @@ Check out `vllm-torchtpu` at tag `dsv41-flash/v6e-1p1d-2026-12-10` (`83e4c1cae1`
 ```shell
 rm -rf /tmp/vllm-torchtpu /tmp/vllm
 
-git clone https://github.com/vllm-project/vllm-torchtpu.git /tmp/vllm-torchtpu
+git clone https://github.com/Ardiegon/vllm-torchtpu.git /tmp/vllm-torchtpu
 git -C /tmp/vllm-torchtpu checkout dsv41-flash/v6e-1p1d-2026-12-10   # commit 83e4c1cae1
 
 git clone https://github.com/vllm-project/vllm.git /tmp/vllm
@@ -183,9 +183,10 @@ kubectl logs -n ${NAMESPACE} vllm-dsv41-flash-decode-0 -c vllm-torchtpu -f
 kubectl logs -n ${NAMESPACE} deployment/vllm-dsv41-flash-proxy -f
 ```
 
-Typical cold start (including GCS shard copy and full XLA compilation):
-- **Prefill (`4x8`, 20L-CED):** ~6-7 minutes (`363-425 s` server compile)
-- **Decode (`4x8`, 40L + Probabilistic DSpark `K=5`):** ~32-33 minutes (`1,941-1,982 s` server compile)
+Typical cold start, measured from container start (image already pulled):
+- **Checkpoint staging (every host):** ~5-6 minutes (`290-370 s` per host) to copy the 48 shards from regional GCS into `/dev/shm`, before `vllm serve` starts.
+- **Prefill (`4x8`, 20L-CED):** ~6-7 minutes of server startup and XLA compilation (`363-425 s`), ~12 minutes in total.
+- **Decode (`4x8`, 40L + Probabilistic DSpark `K=5`):** ~32-33 minutes of server startup and XLA compilation (`1,941-1,982 s`), ~38 minutes in total.
 
 Once both engines are ready, each leader prints:
 
@@ -252,6 +253,10 @@ spec:
       export VLLM_BENCH_DP_SIZE=1
       export HF_HUB_OFFLINE=1
       export PYTHONUNBUFFERED=1
+      # The --target dev image sets PYTHONPATH=/workspace/vllm-torchtpu/src:/workspace/vllm-torchtpu.
+      # Its second entry lets the vLLM source tree (/workspace/vllm-torchtpu/vllm) shadow the
+      # installed vllm package, which breaks `from vllm.benchmarks import serve` below.
+      export PYTHONPATH=/workspace/vllm-torchtpu/src
 
       PROXY="http://vllm-dsv41-flash-proxy-service:8000"
       until curl -sf "${PROXY}/health"; do sleep 30 && echo 'Waiting for 1P1D proxy...'; done
